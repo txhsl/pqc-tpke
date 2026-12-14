@@ -204,3 +204,113 @@ func TestThresholdSigningAndCanonicalVerification(t *testing.T) {
 		t.Fatal("expected verification failure on tampered payload")
 	}
 }
+
+func TestNewCommitteePublicKeyRejectsMalformedKEMPK(t *testing.T) {
+	_, committee := setupTestCommittee(t)
+	badNodes := make([]NodePublicIdentity, len(committee.Nodes))
+	copy(badNodes, committee.Nodes)
+	// Fill ML-KEM-768 public key with 0xff so 12-bit coefficients exceed q=3329.
+	for i := range badNodes[2].KEMPK {
+		badNodes[2].KEMPK[i] = 0xff
+	}
+	if _, err := NewCommitteePublicKey(DefaultThreshold, badNodes); err == nil {
+		t.Fatal("expected NewCommitteePublicKey to reject unnormalized ML-KEM-768 public key")
+	}
+}
+
+func TestAggregateDecryptRejectsMalformedEnvelope(t *testing.T) {
+	nodes, committee := setupTestCommittee(t)
+	env, err := Encrypt(committee, []byte("structural integrity test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var shares []DecryptionShare
+	for i := 0; i < DefaultThreshold; i++ {
+		ds, err := nodes[i].PartialDecrypt(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		shares = append(shares, *ds)
+	}
+
+	// 1. Wrong KeyPackages count.
+	shortEnv := *env
+	shortEnv.KeyPackages = append([]NodeCipherPackage(nil), env.KeyPackages[:DefaultTotal-1]...)
+	if _, _, err := AggregateDecrypt(committee, &shortEnv, shares); err == nil {
+		t.Fatal("expected error when KeyPackages count != committee.Total")
+	}
+
+	// 2. Duplicate NodeID inside KeyPackages (still length 7).
+	dupEnv := *env
+	dupEnv.KeyPackages = append([]NodeCipherPackage(nil), env.KeyPackages...)
+	dupEnv.KeyPackages[1] = dupEnv.KeyPackages[0]
+	if _, _, err := AggregateDecrypt(committee, &dupEnv, shares); err == nil {
+		t.Fatal("expected error on duplicate NodeID in KeyPackages")
+	}
+	if _, err := nodes[0].PartialDecrypt(&dupEnv); err == nil {
+		t.Fatal("expected PartialDecrypt to reject duplicate NodeID package")
+	}
+
+	// 3. Out-of-order KeyPackages.
+	swappedEnv := *env
+	swappedEnv.KeyPackages = append([]NodeCipherPackage(nil), env.KeyPackages...)
+	swappedEnv.KeyPackages[0], swappedEnv.KeyPackages[1] = swappedEnv.KeyPackages[1], swappedEnv.KeyPackages[0]
+	if _, _, err := AggregateDecrypt(committee, &swappedEnv, shares); err == nil {
+		t.Fatal("expected error on out-of-order KeyPackages")
+	}
+
+	// 4. Unknown NodeID inside KeyPackages.
+	unknownEnv := *env
+	unknownEnv.KeyPackages = append([]NodeCipherPackage(nil), env.KeyPackages...)
+	unknownEnv.KeyPackages[6].NodeID = 99
+	if _, _, err := AggregateDecrypt(committee, &unknownEnv, shares); err == nil {
+		t.Fatal("expected error on unknown NodeID in KeyPackages")
+	}
+}
+
+func TestThresholdSigningCanonicalFixedQuorum(t *testing.T) {
+	nodes, committee := setupTestCommittee(t)
+	payload := []byte("canonical-quorum-payload")
+
+	// Submit all 7 valid signatures in reverse order.
+	var allSigs []NodeSignature
+	for i := DefaultTotal - 1; i >= 0; i-- {
+		s, err := nodes[i].SignPayload(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		allSigs = append(allSigs, *s)
+	}
+
+	ts, rejected, err := AggregateSignatures(committee, payload, allSigs)
+	if err != nil {
+		t.Fatalf("AggregateSignatures: %v", err)
+	}
+	if len(rejected) != 0 {
+		t.Fatalf("expected 0 rejected signatures, got %v", rejected)
+	}
+	if len(ts.Signatures) != DefaultThreshold {
+		t.Fatalf("expected exactly %d canonical signatures, got %d", DefaultThreshold, len(ts.Signatures))
+	}
+	for i, s := range ts.Signatures {
+		if s.NodeID != i+1 {
+			t.Fatalf("expected lowest sorted NodeID %d at index %d, got %d", i+1, i, s.NodeID)
+		}
+	}
+	if len(ts.Bytes()) != 12156 {
+		t.Fatalf("expected canonical 5/7 signature byte size 12156, got %d", len(ts.Bytes()))
+	}
+	if err := VerifyThresholdSignature(committee, payload, ts); err != nil {
+		t.Fatalf("VerifyThresholdSignature: %v", err)
+	}
+
+	// VerifyThresholdSignature must reject > Threshold signatures.
+	extra := ThresholdSignature{
+		CommitteeID: ts.CommitteeID,
+		Signatures:  append(append([]NodeSignature(nil), ts.Signatures...), allSigs[0]), // Node 7
+	}
+	if err := VerifyThresholdSignature(committee, payload, &extra); err == nil {
+		t.Fatal("expected VerifyThresholdSignature to reject > Threshold signatures")
+	}
+}

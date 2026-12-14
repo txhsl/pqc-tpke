@@ -113,7 +113,8 @@ type CommitteePublicKey struct {
 	Nodes     []NodePublicIdentity
 }
 
-// NewCommitteePublicKey builds and validates a committee public key bundle.
+// NewCommitteePublicKey builds and validates a committee public key bundle,
+// including sequential node IDs and ML-KEM / ML-DSA public key encodings.
 func NewCommitteePublicKey(threshold int, nodes []NodePublicIdentity) (*CommitteePublicKey, error) {
 	total := len(nodes)
 	if threshold < 2 || total < threshold || total > 255 {
@@ -125,6 +126,14 @@ func NewCommitteePublicKey(threshold int, nodes []NodePublicIdentity) (*Committe
 	for i, node := range sorted {
 		if node.ID != i+1 {
 			return nil, fmt.Errorf("expected sequential node ID %d, got %d", i+1, node.ID)
+		}
+		var kemPK mlkem768.PublicKey
+		if err := kemPK.Unpack(node.KEMPK[:]); err != nil {
+			return nil, fmt.Errorf("invalid ML-KEM public key for node %d: %w", node.ID, err)
+		}
+		var dsaPK mldsa44.PublicKey
+		if err := dsaPK.UnmarshalBinary(node.DSAPK[:]); err != nil {
+			return nil, fmt.Errorf("invalid ML-DSA public key for node %d: %w", node.ID, err)
 		}
 	}
 	return &CommitteePublicKey{
@@ -228,6 +237,9 @@ func computePolyAAD(committeeID [32]byte, allShares []Share) [32]byte {
 // Encrypt generates an AES-256 key, encrypts plaintext once with AES-256-GCM,
 // splits the AES key via (t, n) Shamir, and encapsulates each share with ML-KEM-768.
 func Encrypt(committee *CommitteePublicKey, plaintext []byte) (*EncryptedEnvelope, error) {
+	if committee == nil {
+		return nil, errors.New("nil committee public key")
+	}
 	var aesKey [AESKeySize]byte
 	if _, err := io.ReadFull(rand.Reader, aesKey[:]); err != nil {
 		return nil, err
@@ -293,11 +305,16 @@ func Encrypt(committee *CommitteePublicKey, plaintext []byte) (*EncryptedEnvelop
 
 // PartialDecrypt runs locally on a single committee node without any inter-node communication.
 func (n *Node) PartialDecrypt(env *EncryptedEnvelope) (*DecryptionShare, error) {
+	if env == nil {
+		return nil, errors.New("nil encrypted envelope")
+	}
 	var pkg *NodeCipherPackage
 	for i := range env.KeyPackages {
 		if env.KeyPackages[i].NodeID == n.ID {
+			if pkg != nil {
+				return nil, fmt.Errorf("duplicate cipher package for node %d", n.ID)
+			}
 			pkg = &env.KeyPackages[i]
-			break
 		}
 	}
 	if pkg == nil {
@@ -319,17 +336,38 @@ func (n *Node) PartialDecrypt(env *EncryptedEnvelope) (*DecryptionShare, error) 
 	return &out, nil
 }
 
-// AggregateDecrypt verifies partial decryption shares against the header commitments,
-// rejects any forged shares, reconstructs the AES key from >= t valid shares, and decrypts.
-// Returns the plaintext and the list of node IDs whose shares were rejected.
-func AggregateDecrypt(committee *CommitteePublicKey, env *EncryptedEnvelope, resp []DecryptionShare) ([]byte, []int, error) {
+func validateEnvelopeStructure(committee *CommitteePublicKey, env *EncryptedEnvelope) (map[int]NodeCipherPackage, error) {
+	if committee == nil {
+		return nil, errors.New("nil committee public key")
+	}
+	if env == nil {
+		return nil, errors.New("nil encrypted envelope")
+	}
 	if committee.CommitteeID() != env.CommitteeID {
-		return nil, nil, errors.New("committee ID mismatch")
+		return nil, errors.New("committee ID mismatch")
+	}
+	if len(env.KeyPackages) != committee.Total {
+		return nil, fmt.Errorf("invalid key package count: got %d, want %d", len(env.KeyPackages), committee.Total)
 	}
 
-	pkgByID := make(map[int]NodeCipherPackage, len(env.KeyPackages))
-	for _, p := range env.KeyPackages {
+	pkgByID := make(map[int]NodeCipherPackage, committee.Total)
+	for i, p := range env.KeyPackages {
+		expectedID := committee.Nodes[i].ID
+		if p.NodeID != expectedID {
+			return nil, fmt.Errorf("malformed key package at index %d: got node ID %d, want %d", i, p.NodeID, expectedID)
+		}
 		pkgByID[p.NodeID] = p
+	}
+	return pkgByID, nil
+}
+
+// AggregateDecrypt verifies envelope structure and partial decryption shares against the header
+// commitments, rejects any forged shares, reconstructs the AES key from >= t valid shares, and decrypts.
+// Returns the plaintext and the list of node IDs whose shares were rejected.
+func AggregateDecrypt(committee *CommitteePublicKey, env *EncryptedEnvelope, resp []DecryptionShare) ([]byte, []int, error) {
+	pkgByID, err := validateEnvelopeStructure(committee, env)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	seen := make(map[int]bool, len(resp))
@@ -399,7 +437,8 @@ func AggregateDecrypt(committee *CommitteePublicKey, env *EncryptedEnvelope, res
 	return plaintext, rejected, nil
 }
 
-// CorePayloadHash computes the Witness-Separated hash over business data only.
+// CorePayloadHash is an optional application-layer helper that computes a Witness-Separated
+// digest over business data only (not embedded in SignPayload or ThresholdSignature).
 // Different 5/7 signing subsets will never alter this hash.
 func CorePayloadHash(payload []byte) [32]byte {
 	h := sha3.New256()
@@ -446,14 +485,28 @@ func (n *Node) SignPayload(payload []byte) (*NodeSignature, error) {
 	return &sig, nil
 }
 
-// AggregateSignatures verifies incoming node signatures, filters invalid/duplicate ones,
-// and sorts valid signatures canonically by NodeID ascending.
-func AggregateSignatures(committee *CommitteePublicKey, payload []byte, sigs []NodeSignature) (*ThresholdSignature, []int, error) {
+func unpackCommitteeDSAPublicKeys(committee *CommitteePublicKey) (map[int]*mldsa44.PublicKey, error) {
+	if committee == nil {
+		return nil, errors.New("nil committee public key")
+	}
 	pkByID := make(map[int]*mldsa44.PublicKey, len(committee.Nodes))
 	for _, nodePub := range committee.Nodes {
 		var pk mldsa44.PublicKey
-		pk.Unpack(&nodePub.DSAPK)
+		if err := pk.UnmarshalBinary(nodePub.DSAPK[:]); err != nil {
+			return nil, fmt.Errorf("invalid ML-DSA public key for node %d: %w", nodePub.ID, err)
+		}
 		pkByID[nodePub.ID] = &pk
+	}
+	return pkByID, nil
+}
+
+// AggregateSignatures verifies incoming node signatures, filters invalid/duplicate ones,
+// sorts valid signatures canonically by NodeID ascending, and keeps exactly the lowest
+// Threshold signatures so the resulting ThresholdSignature has a canonical fixed size.
+func AggregateSignatures(committee *CommitteePublicKey, payload []byte, sigs []NodeSignature) (*ThresholdSignature, []int, error) {
+	pkByID, err := unpackCommitteeDSAPublicKeys(committee)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	seen := make(map[int]bool, len(sigs))
@@ -478,9 +531,9 @@ func AggregateSignatures(committee *CommitteePublicKey, payload []byte, sigs []N
 		return nil, rejected, fmt.Errorf("insufficient valid signatures: got %d, need %d", len(valid), committee.Threshold)
 	}
 
-	// Canonical ordering by NodeID ascending, keeping exactly Threshold signatures if desired
-	// (or all valid ones; here we keep the lowest Threshold sorted IDs).
+	// Canonical ordering by NodeID ascending, keeping strictly the lowest Threshold signatures.
 	sort.Slice(valid, func(i, j int) bool { return valid[i].NodeID < valid[j].NodeID })
+	valid = valid[:committee.Threshold]
 
 	return &ThresholdSignature{
 		CommitteeID: committee.CommitteeID(),
@@ -489,20 +542,21 @@ func AggregateSignatures(committee *CommitteePublicKey, payload []byte, sigs []N
 }
 
 // VerifyThresholdSignature enforces committee match, canonical ascending NodeIDs (no duplicates),
-// threshold count >= t, and ML-DSA-44 signature verification for each signer.
+// exact threshold count == t, and ML-DSA-44 signature verification for each signer.
 func VerifyThresholdSignature(committee *CommitteePublicKey, payload []byte, ts *ThresholdSignature) error {
+	if committee == nil || ts == nil {
+		return errors.New("nil committee or threshold signature")
+	}
 	if committee.CommitteeID() != ts.CommitteeID {
 		return errors.New("committee ID mismatch")
 	}
-	if len(ts.Signatures) < committee.Threshold {
-		return fmt.Errorf("insufficient signatures: got %d, need %d", len(ts.Signatures), committee.Threshold)
+	if len(ts.Signatures) != committee.Threshold {
+		return fmt.Errorf("invalid signature count: got %d, want %d", len(ts.Signatures), committee.Threshold)
 	}
 
-	pkByID := make(map[int]*mldsa44.PublicKey, len(committee.Nodes))
-	for _, nodePub := range committee.Nodes {
-		var pk mldsa44.PublicKey
-		pk.Unpack(&nodePub.DSAPK)
-		pkByID[nodePub.ID] = &pk
+	pkByID, err := unpackCommitteeDSAPublicKeys(committee)
+	if err != nil {
+		return err
 	}
 
 	prevID := 0
