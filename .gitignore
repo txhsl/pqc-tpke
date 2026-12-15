@@ -29,6 +29,23 @@ go.work.sum
 # env file
 .env
 
+# Rust / Plonky3 sidecar build artifacts
+# (Keep Cargo.lock tracked for reproducible binary builds)
+target/
+**/target/
+**/*.rs.bk
+
+# Python sidecar cache
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS / temporary logs
+.DS_Store
+Thumbs.db
+*.log
+
 # Editor/IDE
 # .idea/
 # .vscode/

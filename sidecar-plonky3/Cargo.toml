@@ -1,0 +1,30 @@
+[package]
+name = "sidecar-plonky3"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+p3-air = "0.6.1"
+p3-baby-bear = "0.6.1"
+p3-challenger = "0.6.1"
+p3-commit = "0.6.1"
+p3-dft = "0.6.1"
+p3-field = "0.6.1"
+p3-fri = "0.6.1"
+p3-matrix = "0.6.1"
+p3-maybe-rayon = { version = "0.6.1", features = ["parallel"] }
+p3-merkle-tree = "0.6.1"
+p3-poseidon2 = "0.6.1"
+p3-symmetric = "0.6.1"
+p3-uni-stark = "0.6.1"
+p3-util = "0.6.1"
+postcard = { version = "1.0", features = ["alloc"] }
+rand = { version = "0.10", default-features = false, features = ["std_rng"] }
+rand_core = { version = "0.10", default-features = false }
+rand08 = { package = "rand", version = "0.8" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tiny_http = "0.12"
+base64 = "0.22"
+hex = "0.4"
+sha3 = "0.10"
