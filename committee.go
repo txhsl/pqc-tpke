@@ -12,7 +12,7 @@ import (
 	"io"
 	"sort"
 
-	"github.com/cloudflare/circl/kem/mlkem/mlkem768"
+	"github.com/cloudflare/circl/kem/mlkem/mlkem512"
 	"github.com/cloudflare/circl/sign/mldsa/mldsa44"
 	"golang.org/x/crypto/sha3"
 )
@@ -20,15 +20,16 @@ import (
 const (
 	DefaultThreshold = 5
 	DefaultTotal     = 7
-	AESKeySize       = 32
-	SaltSize         = 16
-	SignContext      = "pqc-tpke-v1"
+	AESKeySize             = 32
+	SaltSize               = 16
+	SignContext            = "pqc-tpke-v1"
+	nodeCipherPackageBytes = mlkem512.CiphertextSize + AESKeySize + SaltSize + 32
 )
 
 // NodePublicIdentity bundles a node's decoupled KEM (encryption) and DSA (signing) public keys.
 type NodePublicIdentity struct {
 	ID    int
-	KEMPK [mlkem768.PublicKeySize]byte
+	KEMPK [mlkem512.PublicKeySize]byte
 	DSAPK [mldsa44.PublicKeySize]byte
 }
 
@@ -47,29 +48,29 @@ func (n NodePublicIdentity) Fingerprint() [32]byte {
 }
 
 // Node represents a committee member holding a single 32-byte master seed
-// from which isolated ML-KEM-768 and ML-DSA-44 keypairs are deterministically derived.
+// from which isolated ML-KEM-512 and ML-DSA-44 keypairs are deterministically derived.
 type Node struct {
 	ID         int
 	MasterSeed [32]byte
-	kemPK      *mlkem768.PublicKey
-	kemSK      *mlkem768.PrivateKey
+	kemPK      *mlkem512.PublicKey
+	kemSK      *mlkem512.PrivateKey
 	dsaPK      *mldsa44.PublicKey
 	dsaSK      *mldsa44.PrivateKey
 }
 
-// NewNodeFromSeed deterministically derives both ML-KEM-768 and ML-DSA-44 keypairs
+// NewNodeFromSeed deterministically derives both ML-KEM-512 and ML-DSA-44 keypairs
 // from a single 32-byte master seed using domain-separated SHAKE256.
 func NewNodeFromSeed(id int, masterSeed [32]byte) (*Node, error) {
 	if id < 1 || id > 255 {
 		return nil, fmt.Errorf("node ID must be in 1..255, got %d", id)
 	}
 
-	var kemSeed [mlkem768.KeySeedSize]byte
+	var kemSeed [mlkem512.KeySeedSize]byte
 	xof1 := sha3.NewShake256()
-	_, _ = xof1.Write([]byte("pqc-tpke/mlkem768-seed"))
+	_, _ = xof1.Write([]byte("pqc-tpke/mlkem512-seed"))
 	_, _ = xof1.Write(masterSeed[:])
 	_, _ = xof1.Read(kemSeed[:])
-	kemPK, kemSK := mlkem768.NewKeyFromSeed(kemSeed[:])
+	kemPK, kemSK := mlkem512.NewKeyFromSeed(kemSeed[:])
 
 	var dsaSeed [mldsa44.SeedSize]byte
 	xof2 := sha3.NewShake256()
@@ -127,7 +128,7 @@ func NewCommitteePublicKey(threshold int, nodes []NodePublicIdentity) (*Committe
 		if node.ID != i+1 {
 			return nil, fmt.Errorf("expected sequential node ID %d, got %d", i+1, node.ID)
 		}
-		var kemPK mlkem768.PublicKey
+		var kemPK mlkem512.PublicKey
 		if err := kemPK.Unpack(node.KEMPK[:]); err != nil {
 			return nil, fmt.Errorf("invalid ML-KEM public key for node %d: %w", node.ID, err)
 		}
@@ -160,9 +161,9 @@ func (c *CommitteePublicKey) CommitteeID() [32]byte {
 	return out
 }
 
-// KEMKeyBundleBytes returns the total byte size of all ML-KEM-768 public keys.
+// KEMKeyBundleBytes returns the total byte size of all ML-KEM-512 public keys.
 func (c *CommitteePublicKey) KEMKeyBundleBytes() int {
-	return len(c.Nodes) * mlkem768.PublicKeySize
+	return len(c.Nodes) * mlkem512.PublicKeySize
 }
 
 // DSAKeyBundleBytes returns the total byte size of all ML-DSA-44 public keys.
@@ -173,7 +174,7 @@ func (c *CommitteePublicKey) DSAKeyBundleBytes() int {
 // NodeCipherPackage contains one node's ML-KEM ciphertext, masked Shamir share, and commitment.
 type NodeCipherPackage struct {
 	NodeID      int
-	KEMCT       [mlkem768.CiphertextSize]byte
+	KEMCT       [mlkem512.CiphertextSize]byte
 	MaskedShare [AESKeySize + SaltSize]byte
 	Commit      [32]byte
 }
@@ -188,8 +189,7 @@ type EncryptedEnvelope struct {
 
 // HeaderSizeBytes returns the total size of the threshold key-encapsulation header.
 func (e *EncryptedEnvelope) HeaderSizeBytes() int {
-	perPkg := mlkem768.CiphertextSize + AESKeySize + SaltSize + 32
-	return 32 + len(e.Nonce) + len(e.KeyPackages)*perPkg
+	return 32 + len(e.Nonce) + len(e.KeyPackages)*nodeCipherPackageBytes
 }
 
 // DecryptionShare is produced non-interactively by a single committee node.
@@ -235,7 +235,7 @@ func computePolyAAD(committeeID [32]byte, allShares []Share) [32]byte {
 }
 
 // Encrypt generates an AES-256 key, encrypts plaintext once with AES-256-GCM,
-// splits the AES key via (t, n) Shamir, and encapsulates each share with ML-KEM-768.
+// splits the AES key via (t, n) Shamir, and encapsulates each share with ML-KEM-512.
 func Encrypt(committee *CommitteePublicKey, plaintext []byte) (*EncryptedEnvelope, error) {
 	if committee == nil {
 		return nil, errors.New("nil committee public key")
@@ -270,12 +270,12 @@ func Encrypt(committee *CommitteePublicKey, plaintext []byte) (*EncryptedEnvelop
 
 	pkgs := make([]NodeCipherPackage, committee.Total)
 	for i, nodePub := range committee.Nodes {
-		var pk mlkem768.PublicKey
+		var pk mlkem512.PublicKey
 		if err := pk.Unpack(nodePub.KEMPK[:]); err != nil {
 			return nil, fmt.Errorf("invalid ML-KEM public key for node %d: %w", nodePub.ID, err)
 		}
 
-		var ss [mlkem768.SharedKeySize]byte
+		var ss [mlkem512.SharedKeySize]byte
 		pk.EncapsulateTo(pkgs[i].KEMCT[:], ss[:], nil)
 
 		var salt [SaltSize]byte
@@ -303,6 +303,19 @@ func Encrypt(committee *CommitteePublicKey, plaintext []byte) (*EncryptedEnvelop
 	}, nil
 }
 
+func unmaskNodePackage(kemSK *mlkem512.PrivateKey, pkg *NodeCipherPackage) (share [AESKeySize]byte, salt [SaltSize]byte) {
+	var ss [mlkem512.SharedKeySize]byte
+	kemSK.DecapsulateTo(ss[:], pkg.KEMCT[:])
+	mask := computeShareMask(ss[:])
+	for b := 0; b < AESKeySize; b++ {
+		share[b] = pkg.MaskedShare[b] ^ mask[b]
+	}
+	for b := 0; b < SaltSize; b++ {
+		salt[b] = pkg.MaskedShare[AESKeySize+b] ^ mask[AESKeySize+b]
+	}
+	return share, salt
+}
+
 // PartialDecrypt runs locally on a single committee node without any inter-node communication.
 func (n *Node) PartialDecrypt(env *EncryptedEnvelope) (*DecryptionShare, error) {
 	if env == nil {
@@ -321,19 +334,12 @@ func (n *Node) PartialDecrypt(env *EncryptedEnvelope) (*DecryptionShare, error) 
 		return nil, fmt.Errorf("no cipher package found for node %d", n.ID)
 	}
 
-	var ss [mlkem768.SharedKeySize]byte
-	n.kemSK.DecapsulateTo(ss[:], pkg.KEMCT[:])
-
-	mask := computeShareMask(ss[:])
-	var out DecryptionShare
-	out.NodeID = n.ID
-	for b := 0; b < AESKeySize; b++ {
-		out.Share[b] = pkg.MaskedShare[b] ^ mask[b]
-	}
-	for b := 0; b < SaltSize; b++ {
-		out.Salt[b] = pkg.MaskedShare[AESKeySize+b] ^ mask[AESKeySize+b]
-	}
-	return &out, nil
+	share, salt := unmaskNodePackage(n.kemSK, pkg)
+	return &DecryptionShare{
+		NodeID: n.ID,
+		Share:  share,
+		Salt:   salt,
+	}, nil
 }
 
 func validateEnvelopeStructure(committee *CommitteePublicKey, env *EncryptedEnvelope) (map[int]NodeCipherPackage, error) {
@@ -359,6 +365,41 @@ func validateEnvelopeStructure(committee *CommitteePublicKey, env *EncryptedEnve
 		pkgByID[p.NodeID] = p
 	}
 	return pkgByID, nil
+}
+
+func openThresholdGCM(committee *CommitteePublicKey, committeeID [32]byte, nonce [12]byte, ciphertext []byte, validShares []Share) ([]byte, error) {
+	aesKey, err := CombineShamir(validShares, committee.Threshold)
+	if err != nil {
+		return nil, err
+	}
+
+	// Recompute all n evaluations from the recovered degree-(t-1) polynomial to verify
+	// polynomial consistency against the AES-GCM AAD.
+	allShares := make([]Share, committee.Total)
+	for i := 0; i < committee.Total; i++ {
+		nodeID := byte(committee.Nodes[i].ID)
+		y, err := InterpolateAt(validShares, committee.Threshold, nodeID)
+		if err != nil {
+			return nil, err
+		}
+		allShares[i] = Share{X: nodeID, Y: y}
+	}
+	aad := computePolyAAD(committeeID, allShares)
+
+	block, err := aes.NewCipher(aesKey)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+
+	plaintext, err := gcm.Open(nil, nonce[:], ciphertext, aad[:])
+	if err != nil {
+		return nil, fmt.Errorf("AES-GCM authentication failed: %w", err)
+	}
+	return plaintext, nil
 }
 
 // AggregateDecrypt verifies envelope structure and partial decryption shares against the header
@@ -404,35 +445,9 @@ func AggregateDecrypt(committee *CommitteePublicKey, env *EncryptedEnvelope, res
 		return nil, rejected, fmt.Errorf("not enough valid decryption shares: got %d, need %d", len(validShares), committee.Threshold)
 	}
 
-	aesKey, err := CombineShamir(validShares, committee.Threshold)
+	plaintext, err := openThresholdGCM(committee, env.CommitteeID, env.Nonce, env.Ciphertext, validShares)
 	if err != nil {
 		return nil, rejected, err
-	}
-
-	// Recompute all n evaluations from the recovered degree-(t-1) polynomial to verify
-	// polynomial consistency against the AES-GCM AAD.
-	allShares := make([]Share, committee.Total)
-	for i := 0; i < committee.Total; i++ {
-		y, err := InterpolateAt(validShares, committee.Threshold, byte(i+1))
-		if err != nil {
-			return nil, rejected, err
-		}
-		allShares[i] = Share{X: byte(i + 1), Y: y}
-	}
-	aad := computePolyAAD(env.CommitteeID, allShares)
-
-	block, err := aes.NewCipher(aesKey)
-	if err != nil {
-		return nil, rejected, err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, rejected, err
-	}
-
-	plaintext, err := gcm.Open(nil, env.Nonce[:], env.Ciphertext, aad[:])
-	if err != nil {
-		return nil, rejected, fmt.Errorf("AES-GCM authentication failed: %w", err)
 	}
 	return plaintext, rejected, nil
 }

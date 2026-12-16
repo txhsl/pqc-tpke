@@ -10,7 +10,7 @@ import (
 
 func main() {
 	fmt.Println("=== Post-Quantum (5, 7) Non-Interactive Threshold Demo (No DKG) ===")
-	fmt.Println("KEM: ML-KEM-768 (FIPS 203) | Sig: ML-DSA-44 (FIPS 204) | Data: AES-256-GCM")
+	fmt.Println("KEM: ML-KEM-512 (FIPS 203) | Sig: ML-DSA-44 (FIPS 204) | Data: AES-256-GCM")
 	fmt.Println()
 
 	// 1. 7 个委员会节点各自基于 1 个 32B MasterSeed 独立初始化（无需 DKG）
@@ -33,7 +33,7 @@ func main() {
 
 	fmt.Printf("[1] Committee Initialized (t=%d, n=%d)\n", committee.Threshold, committee.Total)
 	fmt.Printf("    CommitteeID (32B digest): %s\n", hex.EncodeToString(committeeID[:16])+"...")
-	fmt.Printf("    KEM Public Key Bundle   : %d bytes (7 x ML-KEM-768)\n", committee.KEMKeyBundleBytes())
+	fmt.Printf("    KEM Public Key Bundle   : %d bytes (7 x ML-KEM-512)\n", committee.KEMKeyBundleBytes())
 	fmt.Printf("    DSA Public Key Bundle   : %d bytes (7 x ML-DSA-44)\n\n", committee.DSAKeyBundleBytes())
 
 	// 2. 发送端加密：业务数据只用 AES-256-GCM 加密 1 份，32B AES 密钥拆成 7 份封装
@@ -45,7 +45,7 @@ func main() {
 	}
 	encElapsed := time.Since(t0)
 
-	fmt.Printf("[2] Client Encryption (1x AES-256-GCM + 7x ML-KEM-768 Encaps)\n")
+	fmt.Printf("[2] Client Encryption (1x AES-256-GCM + 7x ML-KEM-512 Encaps)\n")
 	fmt.Printf("    Plaintext Size          : %d bytes\n", len(plaintext))
 	fmt.Printf("    AES Ciphertext Size     : %d bytes (only 1 copy of data!)\n", len(env.Ciphertext))
 	fmt.Printf("    Threshold Key Header    : %d bytes (7 key shares + commits)\n", env.HeaderSizeBytes())
@@ -146,5 +146,57 @@ func main() {
 	fmt.Printf("    Same Subset Re-ordered Identical: %v\n", VerifyDeterministicWitnessEqual(tsA, tsA2))
 	fmt.Printf("    CorePayloadHash (State ID)      : %s (invariant across ANY 5/7 subset)\n", hex.EncodeToString(coreHash[:16])+"...")
 	fmt.Printf("    Witness A Hash ({1..5})         : %s\n", hex.EncodeToString(hashSigA[:16])+"...")
-	fmt.Printf("    Witness B Hash ({3..7})         : %s\n", hex.EncodeToString(hashSigB[:16])+"...")
+	fmt.Printf("    Witness B Hash ({3..7})         : %s\n\n", hex.EncodeToString(hashSigB[:16])+"...")
+
+	// 5. MPCitH-VE 可验证加密：实现入块前拦截无效密文 + 解密端 O(1) 委员会防作恶
+	t2 := time.Now()
+	veEnv, err := EncryptVerifiable(committee, plaintext)
+	if err != nil {
+		log.Fatalf("encrypt verifiable: %v", err)
+	}
+	veEncElapsed := time.Since(t2)
+
+	t3 := time.Now()
+	if _, err := VerifyEnvelopeProof(committee, veEnv); err != nil {
+		log.Fatalf("verify envelope proof: %v", err)
+	}
+	veVerifyElapsed := time.Since(t3)
+
+	// 模拟恶意用户篡改其中 1 个节点的封装包，验证解密前提前拦截
+	tampered := *veEnv
+	tampered.RepProofs = veEnv.RepProofs
+	tampered.RepProofs[0].UnopenedPackages = append([]NodeCipherPackage(nil), veEnv.RepProofs[0].UnopenedPackages...)
+	tampered.RepProofs[0].UnopenedPackages[1].MaskedShare[0] ^= 0xff
+	intercepted := false
+	if _, err := VerifyEnvelopeProof(committee, &tampered); err != nil {
+		intercepted = true
+	}
+
+	t4 := time.Now()
+	var veShares []VerifiableDecryptionShare
+	veForged, err := nodes[1].PartialDecryptVerifiable(veEnv)
+	if err != nil {
+		log.Fatalf("ve partial decrypt node 2: %v", err)
+	}
+	veForged.Shares[0][0] ^= 0xaa
+	veShares = append(veShares, *veForged)
+	for _, idx := range honestIndices {
+		ds, err := nodes[idx].PartialDecryptVerifiable(veEnv)
+		if err != nil {
+			log.Fatalf("ve partial decrypt node %d: %v", idx+1, err)
+		}
+		veShares = append(veShares, *ds)
+	}
+	veRecovered, veRejected, err := AggregateDecryptVerifiable(committee, veEnv, veShares)
+	if err != nil {
+		log.Fatalf("ve aggregate decrypt: %v", err)
+	}
+	veDecElapsed := time.Since(t4)
+
+	fmt.Printf("[5] MPCitH-VE Verifiable Encryption (N=%d, tau=%d, ML-KEM-512 ECOM)\n", MPCParties, MPCRepetitions)
+	fmt.Printf("    Proof + Ciphertext Size : %d bytes (%.1f KB)\n", veEnv.ProofAndCiphertextBytes(), float64(veEnv.ProofAndCiphertextBytes())/1024.0)
+	fmt.Printf("    Prove / Verify Latency  : %v / %v\n", veEncElapsed, veVerifyElapsed)
+	fmt.Printf("    Bad Ciphertext Intercept: %v (caught before decryption!)\n", intercepted)
+	fmt.Printf("    Cheater Rejected        : Node %v\n", veRejected)
+	fmt.Printf("    Decrypt Latency         : %v | Recovered: %q\n", veDecElapsed, string(veRecovered))
 }

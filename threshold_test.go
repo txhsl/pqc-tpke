@@ -209,12 +209,12 @@ func TestNewCommitteePublicKeyRejectsMalformedKEMPK(t *testing.T) {
 	_, committee := setupTestCommittee(t)
 	badNodes := make([]NodePublicIdentity, len(committee.Nodes))
 	copy(badNodes, committee.Nodes)
-	// Fill ML-KEM-768 public key with 0xff so 12-bit coefficients exceed q=3329.
+	// Fill ML-KEM-512 public key with 0xff so 12-bit coefficients exceed q=3329.
 	for i := range badNodes[2].KEMPK {
 		badNodes[2].KEMPK[i] = 0xff
 	}
 	if _, err := NewCommitteePublicKey(DefaultThreshold, badNodes); err == nil {
-		t.Fatal("expected NewCommitteePublicKey to reject unnormalized ML-KEM-768 public key")
+		t.Fatal("expected NewCommitteePublicKey to reject unnormalized ML-KEM-512 public key")
 	}
 }
 
@@ -312,5 +312,78 @@ func TestThresholdSigningCanonicalFixedQuorum(t *testing.T) {
 	}
 	if err := VerifyThresholdSignature(committee, payload, &extra); err == nil {
 		t.Fatal("expected VerifyThresholdSignature to reject > Threshold signatures")
+	}
+}
+
+func TestMPCitHVE_EncryptVerifyDecryptWithCheaterDetection(t *testing.T) {
+	nodes, committee := setupTestCommittee(t)
+	plaintext := []byte("Verifiable encryption payload via MPCitH-VE + ML-KEM-512!")
+
+	env, err := EncryptVerifiable(committee, plaintext)
+	if err != nil {
+		t.Fatalf("EncryptVerifiable: %v", err)
+	}
+
+	if _, err := VerifyEnvelopeProof(committee, env); err != nil {
+		t.Fatalf("VerifyEnvelopeProof on honest envelope failed: %v", err)
+	}
+
+	// Early interception: tampering any field in the verifiable envelope must fail BEFORE decryption.
+	badCT := *env
+	badCT.RepProofs = env.RepProofs
+	badCT.RepProofs[0].UnopenedPackages = append([]NodeCipherPackage(nil), env.RepProofs[0].UnopenedPackages...)
+	badCT.RepProofs[0].UnopenedPackages[2].KEMCT[0] ^= 0xff
+	if _, err := VerifyEnvelopeProof(committee, &badCT); err == nil {
+		t.Fatal("expected VerifyEnvelopeProof to reject tampered KEMCT")
+	}
+
+	badMask := *env
+	badMask.RepProofs = env.RepProofs
+	badMask.RepProofs[3].UnopenedPackages = append([]NodeCipherPackage(nil), env.RepProofs[3].UnopenedPackages...)
+	badMask.RepProofs[3].UnopenedPackages[0].MaskedShare[0] ^= 0x01
+	if _, err := VerifyEnvelopeProof(committee, &badMask); err == nil {
+		t.Fatal("expected VerifyEnvelopeProof to reject tampered MaskedShare")
+	}
+
+	badCom := *env
+	badCom.RepProofs = env.RepProofs
+	badCom.RepProofs[7].UnopenedPackages = append([]NodeCipherPackage(nil), env.RepProofs[7].UnopenedPackages...)
+	badCom.RepProofs[7].UnopenedPackages[4].Commit[0] ^= 0x42
+	if _, err := VerifyEnvelopeProof(committee, &badCom); err == nil {
+		t.Fatal("expected VerifyEnvelopeProof to reject tampered Commit")
+	}
+
+	badCipher := *env
+	badCipher.Ciphertext = append([]byte(nil), env.Ciphertext...)
+	badCipher.Ciphertext[0] ^= 0x80
+	if _, err := VerifyEnvelopeProof(committee, &badCipher); err == nil {
+		t.Fatal("expected VerifyEnvelopeProof to reject tampered AES-GCM ciphertext")
+	}
+
+	// Decryption-side O(1) cheater detection: Node 2 forges 1 byte in repetition 5.
+	forged, err := nodes[1].PartialDecryptVerifiable(env)
+	if err != nil {
+		t.Fatalf("PartialDecryptVerifiable node 2: %v", err)
+	}
+	forged.Shares[5][0] ^= 0xff
+
+	shares := []VerifiableDecryptionShare{*forged}
+	for _, idx := range []int{0, 2, 4, 5, 6} {
+		ds, err := nodes[idx].PartialDecryptVerifiable(env)
+		if err != nil {
+			t.Fatalf("PartialDecryptVerifiable node %d: %v", idx+1, err)
+		}
+		shares = append(shares, *ds)
+	}
+
+	recovered, rejected, err := AggregateDecryptVerifiable(committee, env, shares)
+	if err != nil {
+		t.Fatalf("AggregateDecryptVerifiable: %v", err)
+	}
+	if len(rejected) != 1 || rejected[0] != 2 {
+		t.Fatalf("expected node 2 rejected, got %v", rejected)
+	}
+	if string(recovered) != string(plaintext) {
+		t.Fatalf("plaintext mismatch: got %q, want %q", recovered, plaintext)
 	}
 }
