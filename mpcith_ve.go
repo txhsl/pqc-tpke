@@ -20,10 +20,11 @@ import (
 const (
 	// MPCitH-VE parameters (Takahashi & Zaverucha, CiC 2024):
 	// N = 64 MPC parties (log2(N) = 6), tau = 22 parallel repetitions -> (1/64)^22 = 2^-132 soundness.
-	MPCParties     = 64
-	MPCLogParties  = 6
-	MPCRepetitions = 22
-	MPCSeedSize    = 16
+	MPCParties                   = 64
+	MPCLogParties                = 6
+	MPCRepetitions               = 22
+	MPCSeedSize                  = 16
+	MaxVerifiableCiphertextBytes = 1024 * 1024
 )
 
 // VerifiableRepProof holds the MPCitH-VE opening and unopened ML-KEM-512 packages for one repetition.
@@ -447,6 +448,9 @@ func VerifyEnvelopeProof(committee *CommitteePublicKey, env *VerifiableEnvelope)
 	if committee == nil || env == nil {
 		return nil, errors.New("nil committee or verifiable envelope")
 	}
+	if len(env.Ciphertext) > MaxVerifiableCiphertextBytes {
+		return nil, fmt.Errorf("ciphertext too large: got %d, max %d", len(env.Ciphertext), MaxVerifiableCiphertextBytes)
+	}
 	if committee.CommitteeID() != env.CommitteeID {
 		return nil, errors.New("committee ID mismatch")
 	}
@@ -563,8 +567,9 @@ func (n *Node) PartialDecryptVerifiable(env *VerifiableEnvelope) (*VerifiableDec
 	return out, nil
 }
 
-// AggregateDecryptVerifiable verifies the envelope ZK proof, checks every submitted node share
-// against its MPC-bound commitment in O(1), rejects forged shares, and recovers the plaintext.
+// AggregateDecryptVerifiable verifies the envelope ZK proof and checks submitted shares
+// per repetition so that single-repetition Fiat-Shamir grinding by a malicious sender
+// cannot prevent >= t honest nodes from decrypting.
 func AggregateDecryptVerifiable(committee *CommitteePublicKey, env *VerifiableEnvelope, resp []VerifiableDecryptionShare) ([]byte, []int, error) {
 	openedXORs, err := VerifyEnvelopeProof(committee, env)
 	if err != nil {
@@ -577,7 +582,7 @@ func AggregateDecryptVerifiable(committee *CommitteePublicKey, env *VerifiableEn
 	}
 
 	seen := make(map[int]bool, len(resp))
-	var validNodes []VerifiableDecryptionShare
+	var dedupResp []VerifiableDecryptionShare
 	var rejected []int
 
 	for _, ds := range resp {
@@ -585,44 +590,54 @@ func AggregateDecryptVerifiable(committee *CommitteePublicKey, env *VerifiableEn
 			continue
 		}
 		seen[ds.NodeID] = true
-
-		idx, ok := nodeIdxByID[ds.NodeID]
-		if !ok {
+		if _, ok := nodeIdxByID[ds.NodeID]; !ok {
 			rejected = append(rejected, ds.NodeID)
 			continue
 		}
-
-		cheated := false
-		for j := 0; j < MPCRepetitions; j++ {
-			rp := &env.RepProofs[j]
-			pkg := &rp.UnopenedPackages[idx]
-			expectedCom := computeMPCShareCommit(j, int(rp.HiddenParty), ds.NodeID, ds.Shares[j][:], ds.Salts[j][:])
-			if subtle.ConstantTimeCompare(expectedCom[:], pkg.Commit[:]) != 1 {
-				cheated = true
-				break
-			}
-		}
-		if cheated {
-			rejected = append(rejected, ds.NodeID)
-			continue
-		}
-		validNodes = append(validNodes, ds)
+		dedupResp = append(dedupResp, ds)
 	}
 
-	if len(validNodes) < committee.Threshold {
-		return nil, rejected, fmt.Errorf("not enough valid decryption shares: got %d, need %d", len(validNodes), committee.Threshold)
+	failCounts := make([]int, len(dedupResp))
+	pass := make([][]bool, MPCRepetitions)
+	for j := 0; j < MPCRepetitions; j++ {
+		pass[j] = make([]bool, len(dedupResp))
+		rp := &env.RepProofs[j]
+		for k, ds := range dedupResp {
+			idx := nodeIdxByID[ds.NodeID]
+			pkg := &rp.UnopenedPackages[idx]
+			expectedCom := computeMPCShareCommit(j, int(rp.HiddenParty), ds.NodeID, ds.Shares[j][:], ds.Salts[j][:])
+			if subtle.ConstantTimeCompare(expectedCom[:], pkg.Commit[:]) == 1 {
+				pass[j][k] = true
+			} else {
+				failCounts[k]++
+			}
+		}
+	}
+
+	for k, ds := range dedupResp {
+		if failCounts[k] > MPCRepetitions/2 {
+			rejected = append(rejected, ds.NodeID)
+		}
 	}
 
 	var lastErr error
 	for j := 0; j < MPCRepetitions; j++ {
-		repShares := make([]Share, len(validNodes))
-		for k, vn := range validNodes {
-			idx := nodeIdxByID[vn.NodeID]
+		var repShares []Share
+		for k, ds := range dedupResp {
+			if !pass[j][k] {
+				continue
+			}
+			idx := nodeIdxByID[ds.NodeID]
 			fullY := make([]byte, AESKeySize)
 			for b := 0; b < AESKeySize; b++ {
-				fullY[b] = vn.Shares[j][b] ^ openedXORs[j][idx][b]
+				fullY[b] = ds.Shares[j][b] ^ openedXORs[j][idx][b]
 			}
-			repShares[k] = Share{X: byte(vn.NodeID), Y: fullY}
+			repShares = append(repShares, Share{X: byte(ds.NodeID), Y: fullY})
+		}
+
+		if len(repShares) < committee.Threshold {
+			lastErr = fmt.Errorf("rep %d: only %d valid shares, need %d", j, len(repShares), committee.Threshold)
+			continue
 		}
 
 		plaintext, err := openThresholdGCM(committee, env.CommitteeID, env.Nonce, env.Ciphertext, repShares)
@@ -633,5 +648,5 @@ func AggregateDecryptVerifiable(committee *CommitteePublicKey, env *VerifiableEn
 		return plaintext, rejected, nil
 	}
 
-	return nil, rejected, fmt.Errorf("AES-GCM authentication failed across all repetitions: %v", lastErr)
+	return nil, rejected, fmt.Errorf("decryption failed across all repetitions: %v", lastErr)
 }

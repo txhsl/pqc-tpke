@@ -360,12 +360,14 @@ func TestMPCitHVE_EncryptVerifyDecryptWithCheaterDetection(t *testing.T) {
 		t.Fatal("expected VerifyEnvelopeProof to reject tampered AES-GCM ciphertext")
 	}
 
-	// Decryption-side O(1) cheater detection: Node 2 forges 1 byte in repetition 5.
+	// Decryption-side O(1) cheater detection: Node 2 forges its decryption shares.
 	forged, err := nodes[1].PartialDecryptVerifiable(env)
 	if err != nil {
 		t.Fatalf("PartialDecryptVerifiable node 2: %v", err)
 	}
-	forged.Shares[5][0] ^= 0xff
+	for j := range forged.Shares {
+		forged.Shares[j][0] ^= 0xff
+	}
 
 	shares := []VerifiableDecryptionShare{*forged}
 	for _, idx := range []int{0, 2, 4, 5, 6} {
@@ -382,6 +384,39 @@ func TestMPCitHVE_EncryptVerifyDecryptWithCheaterDetection(t *testing.T) {
 	}
 	if len(rejected) != 1 || rejected[0] != 2 {
 		t.Fatalf("expected node 2 rejected, got %v", rejected)
+	}
+	if string(recovered) != string(plaintext) {
+		t.Fatalf("plaintext mismatch: got %q, want %q", recovered, plaintext)
+	}
+}
+
+func TestMPCitHVE_SurvivesSingleRepGrinding(t *testing.T) {
+	nodes, committee := setupTestCommittee(t)
+	plaintext := []byte("5 honest nodes must decrypt even if rep 0 is corrupted for all of them")
+
+	env, err := EncryptVerifiable(committee, plaintext)
+	if err != nil {
+		t.Fatalf("EncryptVerifiable: %v", err)
+	}
+
+	// Simulate a malicious sender who ground 64 Fiat-Shamir hashes to corrupt rep 0
+	// for all 5 honest nodes while leaving reps 1..21 intact.
+	var shares []VerifiableDecryptionShare
+	for _, idx := range []int{0, 2, 4, 5, 6} {
+		ds, err := nodes[idx].PartialDecryptVerifiable(env)
+		if err != nil {
+			t.Fatalf("PartialDecryptVerifiable node %d: %v", idx+1, err)
+		}
+		ds.Shares[0][0] ^= 0x01 // rep 0 fails Commit for every honest node
+		shares = append(shares, *ds)
+	}
+
+	recovered, rejected, err := AggregateDecryptVerifiable(committee, env, shares)
+	if err != nil {
+		t.Fatalf("AggregateDecryptVerifiable should recover via rep 1: %v", err)
+	}
+	if len(rejected) != 0 {
+		t.Fatalf("expected no honest nodes falsely rejected, got %v", rejected)
 	}
 	if string(recovered) != string(plaintext) {
 		t.Fatalf("plaintext mismatch: got %q, want %q", recovered, plaintext)

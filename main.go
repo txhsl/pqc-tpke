@@ -178,7 +178,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("ve partial decrypt node 2: %v", err)
 	}
-	veForged.Shares[0][0] ^= 0xaa
+	for j := range veForged.Shares {
+		veForged.Shares[j][0] ^= 0xaa
+	}
 	veShares = append(veShares, *veForged)
 	for _, idx := range honestIndices {
 		ds, err := nodes[idx].PartialDecryptVerifiable(veEnv)
